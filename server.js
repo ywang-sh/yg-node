@@ -45,6 +45,20 @@ if (!/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{1
 }
 const UUID_BYTES = Buffer.from(UUID.replace(/-/g, ''), 'hex');
 
+// PEERS: 把别的节点并进同一个订阅，格式 "名字|host|uuid|path"，多个用 ; 分隔。
+// 例: PEERS="DE-Frankfurt|ygnode.prod.page|bd5bad23-...|/vless"
+const UUID_RE_G = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const PEERS = (process.env.PEERS || '')
+  .split(';')
+  .map((s) => s.trim())
+  .filter(Boolean)
+  .map((line) => {
+    const [name, host, uuid, path] = line.split('|').map((x) => (x || '').trim());
+    if (!name || !host || !UUID_RE_G.test(uuid || '')) return null;
+    return { name, host, uuid, path: path && path.startsWith('/') ? path : '/vless' };
+  })
+  .filter(Boolean);
+
 const MAX_FRAME = 1 << 20;          // 1 MiB per WS frame
 const CONNECT_TIMEOUT_MS = 10000;
 const KEEPALIVE_MS = 25000;
@@ -57,45 +71,69 @@ function yamlHost(req) {
   return h.split(':')[0] || 'localhost';
 }
 
-function vlessUri(host, tag) {
+function vlessUri(n) {
   const q = new URLSearchParams({
     encryption: 'none',
     security: 'tls',
-    sni: host,
+    sni: n.host,
     type: 'ws',
-    host,
-    path: WS_PATH,
+    host: n.host,
+    path: n.path,
   });
-  return `vless://${UUID}@${host}:443?${q.toString()}#${encodeURIComponent(tag)}`;
+  return `vless://${n.uuid}@${n.host}:443?${q.toString()}#${encodeURIComponent(n.name)}`;
+}
+
+function nodeList(host) {
+  const self = { name: NODE_NAME, host, uuid: UUID, path: WS_PATH };
+  return [self, ...PEERS.filter((p) => p.host !== host)];
 }
 
 function clashYaml(host) {
+  const nodes = nodeList(host);
+  const proxies = nodes
+    .map(
+      (n) => `  - name: ${n.name}
+    type: vless
+    server: ${n.host}
+    port: 443
+    uuid: ${n.uuid}
+    udp: false
+    tls: true
+    servername: ${n.host}
+    network: ws
+    ws-opts:
+      path: ${n.path}
+      headers:
+        Host: ${n.host}
+    client-fingerprint: chrome`
+    )
+    .join('\n');
+  const names = nodes.map((n) => `      - ${n.name}`).join('\n');
+  const inline = nodes.map((n) => n.name).join(', ');
   return `mixed-port: 7890
 allow-lan: false
 mode: rule
 log-level: info
+unified-delay: true
+tcp-concurrent: true
 proxies:
-  - name: ${NODE_NAME}
-    type: vless
-    server: ${host}
-    port: 443
-    uuid: ${UUID}
-    udp: false
-    tls: true
-    servername: ${host}
-    network: ws
-    ws-opts:
-      path: ${WS_PATH}
-      headers:
-        Host: ${host}
-    client-fingerprint: chrome
+${proxies}
 proxy-groups:
+  - name: AUTO
+    type: url-test
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    tolerance: 50
+    proxies: [${inline}]
   - name: PROXY
     type: select
-    proxies:
-      - ${NODE_NAME}
-      - DIRECT
+    proxies: [AUTO, ${inline}, DIRECT]
 rules:
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - DOMAIN-SUFFIX,lan,DIRECT
   - GEOIP,CN,DIRECT
   - MATCH,PROXY
 `;
@@ -135,7 +173,7 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (url === '/sub.txt' || url === '/sub64') {
-    const body = Buffer.from(vlessUri(host, NODE_NAME) + '\n', 'utf8').toString('base64');
+    const body = Buffer.from(nodeList(host).map(vlessUri).join('\n') + '\n', 'utf8').toString('base64');
     res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
     res.end(body);
     return;
@@ -175,6 +213,7 @@ wss.on('connection', (ws, req) => {
     try { ws.ping(); } catch (e) { return kill(); }
   }, KEEPALIVE_MS);
 
+  try { ws._socket && ws._socket.setNoDelay(true); } catch (e) {}
   ws.on('pong', () => {});
   ws.on('close', kill);
   ws.on('error', kill);
@@ -188,14 +227,25 @@ wss.on('connection', (ws, req) => {
     }
   };
 
+  // 流控用 ws.bufferedAmount，不依赖 send 回调 ——
+  // 某些边缘网关不回调/不刷新缓冲，靠回调驱动会直接卡死在几十 KB。
+  const HIGH_WATER = 1024 * 1024;
+  const LOW_WATER = 256 * 1024;
+  const drainCheck = () => {
+    setTimeout(() => {
+      if (closed || !target || target.destroyed) return;
+      if (ws.bufferedAmount > LOW_WATER) drainCheck();
+      else { try { target.resume(); } catch (e) {} }
+    }, 20);
+  };
   const fromTarget = (chunk) => {
     if (closed || ws.readyState !== ws.OPEN) return;
     stats.bytesDown += chunk.length;
-    target.pause();                       // one chunk in flight -> bounded memory
-    ws.send(chunk, (err) => {
-      if (err) return kill();
-      if (!closed && target && !target.destroyed) target.resume();
-    });
+    ws.send(chunk);
+    if (ws.bufferedAmount > HIGH_WATER) {
+      try { target.pause(); } catch (e) {}
+      drainCheck();
+    }
   };
 
   // Try to consume the VLESS request header from `buffered`.
