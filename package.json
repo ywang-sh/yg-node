@@ -1,0 +1,14 @@
+{
+  "name": "layero-vless",
+  "version": "1.1.0",
+  "private": true,
+  "description": "VLESS over WebSocket relay for free-tier PaaS (Layero / blitz.cloud). UUID from env is the only auth.",
+  "main": "server.js",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node server.js",
+    "uuid": "node -e \"console.log(crypto.randomUUID())\"",
+    "test": "node test.js"
+  },
+  "dependencies": { "ws": "^8.18.0" }
+}
